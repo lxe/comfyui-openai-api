@@ -90,12 +90,16 @@ class StreamingPreviewTests(unittest.TestCase):
 
         self.assertNotIn("stream_preview", [item.id for item in chat_schema.inputs])
         self.assertEqual(chat_schema.outputs[-1].id, "stream")
-        self.assertEqual([item.id for item in preview_schema.inputs], ["stream"])
+        self.assertEqual([item.id for item in preview_schema.inputs], ["stream", "enabled"])
         self.assertTrue(preview_schema.is_output_node)
+        self.assertEqual(streaming.StreamingPreview.check_lazy_status(None, False), [])
+        self.assertEqual(streaming.StreamingPreview.check_lazy_status(None, True), ["stream"])
 
         payload = completions.StreamPreviewPayload("Output\nhello")
         result = streaming.StreamingPreview.execute(payload)
         self.assertEqual(result.ui.as_dict(), {"text": ("Output\nhello",)})
+        disabled = streaming.StreamingPreview.execute(enabled=False)
+        self.assertEqual(disabled.ui.as_dict(), {"text": ("",)})
 
     def test_completion_streams_to_connected_sink_and_returns_final_payload(self):
         class Delta:

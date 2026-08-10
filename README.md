@@ -16,7 +16,7 @@ The default `base_url` parameter value targets the official OpenAI API endpoint 
 
 Multiples images are supported as long as they are fed batched to the chat completion node.
 
-For a live response preview, connect the Chat Completion node's `Stream` output to an OpenAI API Streaming Preview node. The preview is an output node, so it can be the end of the execution path while the regular `Response`, `History`, and `Reasoning` outputs remain available for other nodes.
+For a live response preview, connect the Chat Completion node's `Stream` output to an OpenAI API Streaming Preview node. The preview is an output node, so it can be the end of the execution path while the regular `Response`, `History`, and `Reasoning` outputs remain available for other nodes. Its advanced `Enabled` control can bypass the connected completion without evaluating it.
 
 If you want to customize the chat completion, you can chain options to modify the request. Most common options are available as predefined nodes but you can inject any key/value pair using the `Extra body` node.
 
