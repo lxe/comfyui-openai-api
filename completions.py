@@ -24,6 +24,8 @@ from .iotypes import ParamClient, ParamHistory, ParamOptions, ParamStreamPreview
 
 logger = logging.getLogger(__name__)
 
+STREAM_PREVIEW_EVENT = "oaiapi_stream_preview"
+
 
 def comfy_image_to_base64_png_url(image: torch.Tensor) -> str:
     # Taken from the SaveImage ComfyUI node, convert the tensor into a regular image
@@ -127,7 +129,11 @@ def send_stream_preview(text: str, node_ids: tuple[str, ...]) -> None:
     if server.client_id is None:
         return
     for node_id in node_ids:
-        server.send_progress_text(text, node_id, server.client_id)
+        server.send_sync(
+            STREAM_PREVIEW_EVENT,
+            {"node": node_id, "text": text},
+            server.client_id,
+        )
 
 
 class ChatCompletion(io.ComfyNode):

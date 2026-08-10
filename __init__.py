@@ -7,6 +7,11 @@ from .options import OptionSeed, OptionTemperature, OptionMaxTokens, OptionTopP,
 from .streaming import StreamingPreview
 
 
+# Serves the node-scoped live-preview bridge. It uses ComfyUI's own text
+# preview widget; no ComfyUI frontend source changes are required.
+WEB_DIRECTORY = "./web"
+
+
 class OpenAIAPIExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:

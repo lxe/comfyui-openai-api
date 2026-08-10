@@ -75,13 +75,15 @@ class StreamingPreviewTests(unittest.TestCase):
             ("preview",),
         )
 
-    def test_stream_preview_uses_comfyui_progress_text(self):
+    def test_stream_preview_uses_node_scoped_websocket_event(self):
         server = Mock(client_id="client")
         with patch.object(completions.PromptServer, "instance", server, create=True):
             completions.send_stream_preview("partial response", ("preview",))
 
-        server.send_progress_text.assert_called_once_with(
-            "partial response", "preview", "client"
+        server.send_sync.assert_called_once_with(
+            completions.STREAM_PREVIEW_EVENT,
+            {"node": "preview", "text": "partial response"},
+            "client",
         )
 
     def test_preview_is_a_downstream_output_node(self):
