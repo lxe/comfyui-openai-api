@@ -34,5 +34,5 @@ class OptionsPayload:
 
 
 class StreamPreviewPayload:
-    def __init__(self, node_id: str) -> None:
-        self.node_id = node_id
+    def __init__(self, text: str) -> None:
+        self.text = text

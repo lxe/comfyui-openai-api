@@ -1,4 +1,4 @@
-from comfy_api.latest import io
+from comfy_api.latest import io, ui
 
 from .iotypes import ParamStreamPreview, StreamPreviewPayload
 
@@ -11,19 +11,16 @@ class StreamingPreview(io.ComfyNode):
             display_name="OpenAI API - Streaming Preview",
             category="OpenAI API",
             description="Displays live reasoning and response text from a connected OpenAI API chat completion.",
-            outputs=[
-                ParamStreamPreview.Output(
-                    id="preview_target",
-                    display_name="Preview Destination",
-                    tooltip="Connect this destination to a Chat Completion node to display its live stream here.",
+            inputs=[
+                ParamStreamPreview.Input(
+                    id="stream",
+                    display_name="Stream",
+                    tooltip="Connect the Stream output from a Chat Completion node.",
                 ),
             ],
-            hidden=[io.Hidden.unique_id],
+            is_output_node=True,
         )
 
     @classmethod
-    def execute(cls) -> io.NodeOutput:
-        node_id = getattr(getattr(cls, "hidden", None), "unique_id", None)
-        if node_id is None:
-            raise RuntimeError("OpenAI API Streaming Preview could not resolve its node ID")
-        return io.NodeOutput(StreamPreviewPayload(str(node_id)))
+    def execute(cls, stream: StreamPreviewPayload) -> io.NodeOutput:
+        return io.NodeOutput(ui=ui.PreviewText(stream.text))

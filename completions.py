@@ -16,7 +16,7 @@ from openai.types.chat.chat_completion_content_part_param import ChatCompletionC
 
 import comfy.model_management
 from comfy_api.latest import io, ui
-from comfy_execution.utils import get_executing_context
+from comfy_execution.graph_utils import is_link
 from server import PromptServer
 
 from .iotypes import ParamClient, ParamHistory, ParamOptions, ParamStreamPreview, HistoryPayload, OptionsPayload, StreamPreviewPayload
@@ -107,18 +107,27 @@ def format_stream_preview(reasoning: str, response: str) -> str:
     return "\n\n".join(sections) if sections else "Waiting for first token…"
 
 
-def send_stream_preview(text: str, node_id: str, prompt_id: str | None) -> None:
+def find_stream_preview_node_ids(dynprompt: Any, source_node_id: str) -> tuple[str, ...]:
+    if dynprompt is None:
+        return ()
+
+    targets: list[str] = []
+    for node_id in sorted(dynprompt.all_node_ids(), key=str):
+        node = dynprompt.get_node(node_id)
+        if node.get("class_type") != "OAIAPI_StreamingPreview":
+            continue
+        stream_input = node.get("inputs", {}).get("stream")
+        if is_link(stream_input) and str(stream_input[0]) == source_node_id:
+            targets.append(str(node_id))
+    return tuple(targets)
+
+
+def send_stream_preview(text: str, node_ids: tuple[str, ...]) -> None:
     server = PromptServer.instance
     if server.client_id is None:
         return
-
-    payload = {
-        "nodeId": str(node_id),
-        "text": text,
-    }
-    if prompt_id is not None:
-        payload["prompt_id"] = prompt_id
-    server.send_sync("progress_text", payload, server.client_id)
+    for node_id in node_ids:
+        server.send_progress_text(text, node_id, server.client_id)
 
 
 class ChatCompletion(io.ComfyNode):
@@ -180,12 +189,6 @@ class ChatCompletion(io.ComfyNode):
                     optional=True,
                     tooltip="Image(s) to include in the request",
                 ),
-                ParamStreamPreview.Input(
-                    id="stream_preview",
-                    display_name="Preview Destination",
-                    optional=True,
-                    tooltip="A Streaming Preview node that receives live reasoning and response text",
-                ),
             ],
             outputs=[
                 io.String.Output(
@@ -203,8 +206,13 @@ class ChatCompletion(io.ComfyNode):
                     display_name="Reasoning",
                     tooltip="Reasoning content or summaries returned by the provider. Empty when unavailable.",
                 ),
+                ParamStreamPreview.Output(
+                    id="stream",
+                    display_name="Stream",
+                    tooltip="Connect to an OpenAI API Streaming Preview node.",
+                ),
             ],
-            hidden=[io.Hidden.unique_id],
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
         )
 
     @classmethod
@@ -217,9 +225,8 @@ class ChatCompletion(io.ComfyNode):
 
     @classmethod
     def fingerprint_inputs(cls, **kwargs) -> str:
-        kwargs.pop("stream_preview", None)
         if kwargs.get("force_regen"):
-            return str(time.time())  # Use timestamp for always refresh
+            return str(time.time_ns())
         else:
             # Return a sorted key sorted JSON string of the inputs for fingerprinting
             # Remove force_regen as it will always be False in this path
@@ -235,7 +242,6 @@ class ChatCompletion(io.ComfyNode):
                 history: HistoryPayload | None = None,
                 options: OptionsPayload | None = None,
                 images: torch.Tensor | None = None,
-                stream_preview: StreamPreviewPayload | None = None,
                 force_regen: bool = False,
                 ) -> io.NodeOutput:
         # Handle options
@@ -355,11 +361,12 @@ class ChatCompletion(io.ComfyNode):
         logger.info("[OpenAI API] Chat completion started: model=%r, max_tokens=%s", model, token_budget)
         started_at = time.monotonic()
         own_node_id = getattr(getattr(cls, "hidden", None), "unique_id", None)
-        preview_node_id = stream_preview.node_id if stream_preview is not None else own_node_id
-        execution_context = get_executing_context()
-        prompt_id = execution_context.prompt_id if execution_context is not None else None
-        if preview_node_id:
-            send_stream_preview(format_stream_preview("", ""), preview_node_id, prompt_id)
+        preview_node_ids = find_stream_preview_node_ids(
+            getattr(getattr(cls, "hidden", None), "dynprompt", None),
+            str(own_node_id),
+        ) if own_node_id is not None else ()
+        if preview_node_ids:
+            send_stream_preview(format_stream_preview("", ""), preview_node_ids)
 
         stream = client.chat.completions.create(
             model=model,
@@ -403,19 +410,19 @@ class ChatCompletion(io.ComfyNode):
                     finish_reason = choice.finish_reason
 
                 now = time.monotonic()
-                if preview_node_id and now - last_preview_at >= 0.1:
+                if preview_node_ids and now - last_preview_at >= 0.1:
                     send_stream_preview(
                         format_stream_preview("".join(reasoning_parts), "".join(response_parts)),
-                        preview_node_id,
-                        prompt_id,
+                        preview_node_ids,
                     )
                     last_preview_at = now
 
         response = "".join(response_parts)
         reasoning = "".join(reasoning_parts)
         refusal = "".join(refusal_parts)
-        if preview_node_id:
-            send_stream_preview(format_stream_preview(reasoning, response), preview_node_id, prompt_id)
+        stream_preview = StreamPreviewPayload(format_stream_preview(reasoning, response))
+        if preview_node_ids:
+            send_stream_preview(stream_preview.text, preview_node_ids)
 
         elapsed = time.monotonic() - started_at
         logger.info(
@@ -454,5 +461,6 @@ class ChatCompletion(io.ComfyNode):
             response,
             HistoryPayload(messages),
             reasoning,
+            stream_preview,
             ui=ui.PreviewText(stats) if stats else ui.PreviewText(""),
         )
