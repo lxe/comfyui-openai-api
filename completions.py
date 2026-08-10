@@ -16,6 +16,7 @@ from openai.types.chat.chat_completion_content_part_param import ChatCompletionC
 
 import comfy.model_management
 from comfy_api.latest import io, ui
+from comfy_execution.utils import get_executing_context
 from server import PromptServer
 
 from .iotypes import ParamClient, ParamHistory, ParamOptions, ParamStreamPreview, HistoryPayload, OptionsPayload, StreamPreviewPayload
@@ -104,6 +105,20 @@ def format_stream_preview(reasoning: str, response: str) -> str:
     if response.strip():
         sections.append(f"Output\n{response.strip()}")
     return "\n\n".join(sections) if sections else "Waiting for first token…"
+
+
+def send_stream_preview(text: str, node_id: str, prompt_id: str | None) -> None:
+    server = PromptServer.instance
+    if server.client_id is None:
+        return
+
+    payload = {
+        "nodeId": str(node_id),
+        "text": text,
+    }
+    if prompt_id is not None:
+        payload["prompt_id"] = prompt_id
+    server.send_sync("progress_text", payload, server.client_id)
 
 
 class ChatCompletion(io.ComfyNode):
@@ -341,8 +356,10 @@ class ChatCompletion(io.ComfyNode):
         started_at = time.monotonic()
         own_node_id = getattr(getattr(cls, "hidden", None), "unique_id", None)
         preview_node_id = stream_preview.node_id if stream_preview is not None else own_node_id
+        execution_context = get_executing_context()
+        prompt_id = execution_context.prompt_id if execution_context is not None else None
         if preview_node_id:
-            PromptServer.instance.send_progress_text(format_stream_preview("", ""), preview_node_id)
+            send_stream_preview(format_stream_preview("", ""), preview_node_id, prompt_id)
 
         stream = client.chat.completions.create(
             model=model,
@@ -387,9 +404,10 @@ class ChatCompletion(io.ComfyNode):
 
                 now = time.monotonic()
                 if preview_node_id and now - last_preview_at >= 0.1:
-                    PromptServer.instance.send_progress_text(
+                    send_stream_preview(
                         format_stream_preview("".join(reasoning_parts), "".join(response_parts)),
                         preview_node_id,
+                        prompt_id,
                     )
                     last_preview_at = now
 
@@ -397,7 +415,7 @@ class ChatCompletion(io.ComfyNode):
         reasoning = "".join(reasoning_parts)
         refusal = "".join(refusal_parts)
         if preview_node_id:
-            PromptServer.instance.send_progress_text(format_stream_preview(reasoning, response), preview_node_id)
+            send_stream_preview(format_stream_preview(reasoning, response), preview_node_id, prompt_id)
 
         elapsed = time.monotonic() - started_at
         logger.info(
