@@ -8,6 +8,7 @@ from openai.types.chat.chat_completion_message_param import ChatCompletionMessag
 ParamClient = io.Custom("OAIAPI_CLIENT")
 ParamHistory = io.Custom("OAIAPI_HISTORY")
 ParamOptions = io.Custom("OAIAPI_OPTIONS")
+ParamStreamPreview = io.Custom("OAIAPI_STREAM_PREVIEW")
 
 
 class HistoryPayload:
@@ -30,3 +31,8 @@ class OptionsPayload:
 
     def __str__(self) -> str:
         return json.dumps(self.options, indent=4)
+
+
+class StreamPreviewPayload:
+    def __init__(self, node_id: str) -> None:
+        self.node_id = node_id

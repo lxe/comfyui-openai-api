@@ -1,6 +1,7 @@
 import base64
 from io import BytesIO
 import json
+import logging
 import time
 from typing import Any
 
@@ -9,12 +10,18 @@ import numpy as np
 from PIL import Image
 from openai import OpenAI
 from openai.types.completion_usage import CompletionUsage
+from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.chat.chat_completion_message_param import ChatCompletionMessageParam
 from openai.types.chat.chat_completion_content_part_param import ChatCompletionContentPartParam
 
+import comfy.model_management
 from comfy_api.latest import io, ui
+from server import PromptServer
 
-from .iotypes import ParamClient, ParamHistory, ParamOptions, HistoryPayload, OptionsPayload
+from .iotypes import ParamClient, ParamHistory, ParamOptions, ParamStreamPreview, HistoryPayload, OptionsPayload, StreamPreviewPayload
+
+
+logger = logging.getLogger(__name__)
 
 
 def comfy_image_to_base64_png_url(image: torch.Tensor) -> str:
@@ -32,59 +39,71 @@ def comfy_image_to_base64_png_url(image: torch.Tensor) -> str:
 def format_usage(usage: CompletionUsage | None) -> str | None:
     if usage is None:
         return None
-    # Prompt tokens
+
     text = f"Prompt tokens: {usage.prompt_tokens}"
     if usage.prompt_tokens_details is not None:
-        text += f" ("
-        details = False
+        details = []
         if usage.prompt_tokens_details.audio_tokens is not None and \
                 usage.prompt_tokens_details.audio_tokens > 0:
-            # if details:
-            #     text += ", "
-            text += f"audio: {usage.prompt_tokens_details.audio_tokens}"
-            details = True
+            details.append(f"audio: {usage.prompt_tokens_details.audio_tokens}")
         if usage.prompt_tokens_details.cached_tokens is not None and \
                 usage.prompt_tokens_details.cached_tokens > 0:
-            if details:
-                text += ", "
-            text += f"cached: {usage.prompt_tokens_details.cached_tokens}"
-        text += ")"
-    # Completion tokens
-    text += f"\nCompletions tokens: {usage.completion_tokens}"
+            details.append(f"cached: {usage.prompt_tokens_details.cached_tokens}")
+        if details:
+            text += f" ({', '.join(details)})"
+
+    text += f"\nCompletion tokens: {usage.completion_tokens}"
     if usage.completion_tokens_details is not None:
-        text += f" ("
-        details = False
+        details = []
         if usage.completion_tokens_details.audio_tokens is not None and \
                 usage.completion_tokens_details.audio_tokens > 0:
-            text += f"audio: {usage.completion_tokens_details.audio_tokens}"
-            details = True
+            details.append(f"audio: {usage.completion_tokens_details.audio_tokens}")
         if usage.completion_tokens_details.reasoning_tokens is not None and \
                 usage.completion_tokens_details.reasoning_tokens > 0:
-            if details:
-                text += ", "
-            text += f"reasoning: {usage.completion_tokens_details.reasoning_tokens}"
-            details = True
+            details.append(f"reasoning: {usage.completion_tokens_details.reasoning_tokens}")
         if usage.completion_tokens_details.accepted_prediction_tokens is not None and \
                 usage.completion_tokens_details.accepted_prediction_tokens > 0:
-            if details:
-                text += ", "
-            text += f"prediction accepted: {usage.completion_tokens_details.accepted_prediction_tokens}"
-            details = True
+            details.append(f"prediction accepted: {usage.completion_tokens_details.accepted_prediction_tokens}")
         if usage.completion_tokens_details.rejected_prediction_tokens is not None and \
                 usage.completion_tokens_details.rejected_prediction_tokens > 0:
-            if details:
-                text += ", "
-            text += f"prediction rejected: {usage.completion_tokens_details.rejected_prediction_tokens}"
-            details = True
-        if usage.completion_tokens_details.audio_tokens is not None and \
-                usage.completion_tokens_details.audio_tokens > 0:
-            if details:
-                text += ", "
-            text += f"audio: {usage.completion_tokens_details.audio_tokens}"
-            # details = True
-        text += ")"
-    # Return the formatted text
+            details.append(f"prediction rejected: {usage.completion_tokens_details.rejected_prediction_tokens}")
+        if details:
+            text += f" ({', '.join(details)})"
+
     return text
+
+
+def extract_reasoning(delta: ChoiceDelta) -> str:
+    data = delta.model_dump()
+    fragments: list[str] = []
+    seen: set[str] = set()
+    for field in ("reasoning_content", "reasoning"):
+        value = data.get(field)
+        if isinstance(value, str) and value and value not in seen:
+            fragments.append(value)
+            seen.add(value)
+
+    details = data.get("reasoning_details")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            for field in ("summary", "text"):
+                value = detail.get(field)
+                if isinstance(value, str) and value and value not in seen:
+                    fragments.append(value)
+                    seen.add(value)
+
+    return "".join(fragments)
+
+
+def format_stream_preview(reasoning: str, response: str) -> str:
+    sections: list[str] = []
+    if reasoning.strip():
+        sections.append(f"Reasoning\n{reasoning.strip()}")
+    if response.strip():
+        sections.append(f"Output\n{response.strip()}")
+    return "\n\n".join(sections) if sections else "Waiting for first token…"
 
 
 class ChatCompletion(io.ComfyNode):
@@ -146,6 +165,12 @@ class ChatCompletion(io.ComfyNode):
                     optional=True,
                     tooltip="Image(s) to include in the request",
                 ),
+                ParamStreamPreview.Input(
+                    id="stream_preview",
+                    display_name="Preview Destination",
+                    optional=True,
+                    tooltip="A Streaming Preview node that receives live reasoning and response text",
+                ),
             ],
             outputs=[
                 io.String.Output(
@@ -158,7 +183,13 @@ class ChatCompletion(io.ComfyNode):
                     display_name="History",
                     tooltip="Conversation history",
                 ),
+                io.String.Output(
+                    id="reasoning",
+                    display_name="Reasoning",
+                    tooltip="Reasoning content or summaries returned by the provider. Empty when unavailable.",
+                ),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
@@ -171,6 +202,7 @@ class ChatCompletion(io.ComfyNode):
 
     @classmethod
     def fingerprint_inputs(cls, **kwargs) -> str:
+        kwargs.pop("stream_preview", None)
         if kwargs.get("force_regen"):
             return str(time.time())  # Use timestamp for always refresh
         else:
@@ -187,7 +219,8 @@ class ChatCompletion(io.ComfyNode):
                 system_prompt: str | None = None,
                 history: HistoryPayload | None = None,
                 options: OptionsPayload | None = None,
-                images: list[torch.Tensor] | None = None,
+                images: torch.Tensor | None = None,
+                stream_preview: StreamPreviewPayload | None = None,
                 force_regen: bool = False,
                 ) -> io.NodeOutput:
         # Handle options
@@ -222,6 +255,9 @@ class ChatCompletion(io.ComfyNode):
             if "use_developer_role" in extra_body:
                 use_developer_role = extra_body["use_developer_role"]
                 del extra_body["use_developer_role"]
+            # Streaming is owned by this node so progress and final outputs stay in sync.
+            extra_body.pop("stream", None)
+            extra_body.pop("stream_options", None)
         # Handle system prompt
         if history is not None:
             messages = history.get_msgs_copy()
@@ -267,7 +303,8 @@ class ChatCompletion(io.ComfyNode):
                     })
         # Handle user message
         if images is not None:
-            # Build multi modal content
+            # ComfyUI IMAGE inputs are batched tensors. Preserve each batch item as
+            # a separate multimodal content part, then send the user's prompt once.
             content: list[ChatCompletionContentPartParam] = []
             for image in images:
                 content.append(
@@ -278,12 +315,13 @@ class ChatCompletion(io.ComfyNode):
                         }
                     }
                 )
-                content.append(
-                    {
-                        "type": "text",
-                        "text": prompt
-                    }
-                )
+            content.append(
+                {
+                    "type": "text",
+                    "text": prompt
+                }
+            )
+            logger.info("[OpenAI API] Attaching %d image(s) to the user message", len(images))
             # Add the multi-modal content to the messages list
             messages.append(
                 {
@@ -298,8 +336,15 @@ class ChatCompletion(io.ComfyNode):
                     "content": prompt
                 }
             )
-        # Create the completion
-        completion = client.chat.completions.create(
+        token_budget = max_tokens if max_tokens is not None else "server default"
+        logger.info("[OpenAI API] Chat completion started: model=%r, max_tokens=%s", model, token_budget)
+        started_at = time.monotonic()
+        own_node_id = getattr(getattr(cls, "hidden", None), "unique_id", None)
+        preview_node_id = stream_preview.node_id if stream_preview is not None else own_node_id
+        if preview_node_id:
+            PromptServer.instance.send_progress_text(format_stream_preview("", ""), preview_node_id)
+
+        stream = client.chat.completions.create(
             model=model,
             messages=messages,
             seed=seed,  # deprecated, should we remove it?
@@ -310,22 +355,86 @@ class ChatCompletion(io.ComfyNode):
             frequency_penalty=frequency_penalty,
             presence_penalty=presence_penalty,
             extra_body=extra_body,
-            n=1
+            n=1,
+            stream=True,
+            stream_options={"include_usage": True},
         )
-        # Add the response to the history
+        response_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        refusal_parts: list[str] = []
+        finish_reason: str | None = None
+        usage: CompletionUsage | None = None
+        last_preview_at = 0.0
+        with stream:
+            for chunk in stream:
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                if chunk.usage is not None:
+                    usage = chunk.usage
+                if not chunk.choices:
+                    continue
+
+                choice = chunk.choices[0]
+                delta = choice.delta
+                if delta.content:
+                    response_parts.append(delta.content)
+                reasoning_fragment = extract_reasoning(delta)
+                if reasoning_fragment:
+                    reasoning_parts.append(reasoning_fragment)
+                if delta.refusal:
+                    refusal_parts.append(delta.refusal)
+                if choice.finish_reason is not None:
+                    finish_reason = choice.finish_reason
+
+                now = time.monotonic()
+                if preview_node_id and now - last_preview_at >= 0.1:
+                    PromptServer.instance.send_progress_text(
+                        format_stream_preview("".join(reasoning_parts), "".join(response_parts)),
+                        preview_node_id,
+                    )
+                    last_preview_at = now
+
+        response = "".join(response_parts)
+        reasoning = "".join(reasoning_parts)
+        refusal = "".join(refusal_parts)
+        if preview_node_id:
+            PromptServer.instance.send_progress_text(format_stream_preview(reasoning, response), preview_node_id)
+
+        elapsed = time.monotonic() - started_at
+        logger.info(
+            "[OpenAI API] Chat completion finished in %.1fs (finish_reason=%s)",
+            elapsed,
+            finish_reason,
+        )
+
+        stats = format_usage(usage)
+        if stats:
+            logger.info("[OpenAI API] Usage:\n%s", stats)
+
+        if finish_reason == "length":
+            result = "The truncated response was discarded." if response and response.strip() else "No final response was produced."
+            raise RuntimeError(
+                f"OpenAI API chat completion reached its token limit "
+                f"(max_tokens={token_budget}). {result} Increase Max Tokens or reduce the requested reasoning."
+            )
+
+        if response is None or not response.strip():
+            detail = " The server returned reasoning but no final answer." if reasoning else ""
+            if refusal:
+                detail += f" Refusal: {refusal}"
+            raise RuntimeError(
+                f"OpenAI API chat completion returned no text "
+                f"(finish_reason={finish_reason}).{detail}"
+            )
+
         messages.append(
             {
-                "role": completion.choices[0].message.role,
-                "content": completion.choices[0].message.content
+                "role": "assistant",
+                "content": response
             }
         )
-        # Handle usage stats as text preview
-        stats = format_usage(completion.usage)
-        # add it to the console following the openai http call log for now as previewtext does not work yet
-        print(stats)
-        # Return the response and the history and the stats for the UI
         return io.NodeOutput(
-            completion.choices[0].message.content,
+            response,
             HistoryPayload(messages),
+            reasoning,
             ui=ui.PreviewText(stats) if stats else ui.PreviewText(""),
         )

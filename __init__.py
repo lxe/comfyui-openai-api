@@ -4,6 +4,7 @@ from comfy_api.latest import ComfyExtension, io
 from .client import Client
 from .completions import ChatCompletion
 from .options import OptionSeed, OptionTemperature, OptionMaxTokens, OptionTopP, OptionFrequencyPenalty, OptionPresencePenalty, OptionExtraBody, OptionDeveloperRole
+from .streaming import StreamingPreview
 
 
 class OpenAIAPIExtension(ComfyExtension):
@@ -11,6 +12,7 @@ class OpenAIAPIExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
             Client,
+            StreamingPreview,
             ChatCompletion,
             OptionSeed,
             OptionTemperature,
